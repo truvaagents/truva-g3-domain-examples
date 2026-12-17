@@ -40,7 +40,7 @@ The supplied source profile now has `assessment_ready: true`; the original
 uncommitted-source limitation is no longer the shipped configuration. Readiness
 still depends on the operator's repository, contract and deployed build agreeing.
 
-All maintenance modules pin v0.6.2. The v0.6.0 existing-cluster run resolved the
+All maintenance modules pin v0.7.1. The v0.6.0 existing-cluster run resolved the
 target's immutable source, inspected files and supplied the repair snapshot.
 A full investigation using a user-owned fork remains a
 [release gate](../../README.md#public-release-readiness).

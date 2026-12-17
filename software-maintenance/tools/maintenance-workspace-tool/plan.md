@@ -1,6 +1,6 @@
 # Maintenance workspace tool — implementation reference
 
-Implemented with published TruvaG3 v0.6.2 dependencies. See the
+Implemented with published TruvaG3 v0.7.1 dependencies. See the
 [README](../../README.md) for deployment and sandbox requirements.
 
 ## Responsibility and capabilities
