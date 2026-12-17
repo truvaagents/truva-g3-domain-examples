@@ -1,4 +1,4 @@
-FROM golang:1.27.0-bookworm AS builder
+FROM golang:1.27.5-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl g++ git && rm -rf /var/lib/apt/lists/*
 ARG TARGETARCH
 ARG LADYBUG_VERSION=0.17.0
@@ -15,9 +15,6 @@ RUN set -eu; \
     test -f /opt/ladybug/lbug.h; \
     test -e /opt/ladybug/liblbug.so
 WORKDIR /workspace
-COPY truva-g3/core/ ./truva-g3/core/
-COPY truva-g3/resilience/ ./truva-g3/resilience/
-COPY truva-g3/telemetry/ ./truva-g3/telemetry/
 COPY truva-g3-domain-examples/agentic-commerce/domain-knowledge-gateway/ ./truva-g3-domain-examples/agentic-commerce/domain-knowledge-gateway/
 COPY truva-g3-domain-examples/agentic-commerce/domain-packs/ ./truva-g3-domain-examples/agentic-commerce/domain-packs/
 COPY truva-g3-domain-examples/agentic-commerce/commerce-core/data/policy-release.json ./truva-g3-domain-examples/agentic-commerce/commerce-core/data/policy-release.json

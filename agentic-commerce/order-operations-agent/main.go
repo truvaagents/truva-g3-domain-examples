@@ -124,13 +124,22 @@ func run() int {
 	hitlConfig := orchestratorConfig.HITL
 	var hitl *HITLInfrastructure
 	if hitlConfig.Enabled {
+		keys, keyErr := core.NewRedisKeyspace(os.Getenv("TRUVAG3_REDIS_NAMESPACE"))
+		if keyErr != nil {
+			return logAgentFailure(agent, "recovery_receipt_keyspace", keyErr)
+		}
+		agent.receipts = recoveryReceipts{client: redisClient, ttl: storeConfig.TTL, keys: keys}
 		hitl, err = SetupHITL(agent.Logger, hitlConfig, agent.HandleHITLExpiry)
 		if err != nil {
 			return logAgentFailure(agent, "setup_hitl", err)
 		}
 		defer hitl.Close()
+		hitl.Resumer, err = agent.newRecoveryResumer(hitl.CheckpointStore)
+		if err != nil {
+			return logAgentFailure(agent, "setup_hitl_resume", err)
+		}
 		agent.SetHITL(hitl)
-		handler := orchestration.NewHITLHandler(
+		handler, err := orchestration.NewHITLHandler(
 			newHITLCommandProjectingController(
 				hitl.Controller,
 				hitl.CheckpointStore,
@@ -139,6 +148,9 @@ func run() int {
 			hitl.CheckpointStore,
 			orchestration.WithHITLHandlerLogger(agent.Logger),
 		)
+		if err != nil {
+			return logAgentFailure(agent, "create_hitl_handler", err)
+		}
 		if err := agent.HandleFunc("/hitl/checkpoints", handler.HandleListCheckpoints); err != nil {
 			return logAgentFailure(agent, "register_hitl_list", err)
 		}

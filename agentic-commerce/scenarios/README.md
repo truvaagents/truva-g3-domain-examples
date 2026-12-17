@@ -77,10 +77,13 @@ curl -sS -X POST http://127.0.0.1:8395/api/capabilities/manage_demo_state \
 Approve the checkpoint, then resume it. Resume must return HTTP 409 with
 `status=replan_required`,
 `terminal_outcome=policy_changed_during_hitl`, and
-`retry_same_event=true`. The original task becomes safely retryable. The old
-approval checkpoint is aborted, no recovery command is stored, and `ORD-1004`
-remains version 1 with no recovery record. Reposting the same event must create
-a fresh decision against the active release rather than reuse the old approval.
+`retry_same_event=true`. The original task becomes safely retryable. No recovery command is stored and `ORD-1004` remains at version 1.
+
+With v0.7.1 a failed resume releases its claim, so the checkpoint can still
+show `approved`. The [agent](../order-operations-agent/recovery_resume.go)
+dispatches only when the original task is waiting for that exact checkpoint.
+Resuming the old checkpoint again returns HTTP 409. Repost the same event to
+get a fresh decision against the active release.
 
 `policy-changed-reapproval.json` uses `ORD-1007` at 349 USD to prove the
 stronger continuation: after the old basis is rejected and the same event is

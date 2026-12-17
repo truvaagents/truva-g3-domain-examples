@@ -27,20 +27,21 @@ const (
 )
 
 type recoveryOutcomeTracker struct {
-	mu              sync.Mutex
-	policyOutcome   string
-	policyStepID    string
-	commandExecuted bool
-	verified        bool
-	resumeGuard     string
-	resumeReason    string
-	order           *observedOrderAudit
-	decision        *policyDecisionAudit
-	command         *commandAudit
-	verification    *verificationAudit
-	notification    *notificationAudit
-	evidence        map[string]evidenceAudit
-	optionChannels  map[string]string
+	mu                 sync.Mutex
+	policyOutcome      string
+	policyStepID       string
+	commandExecuted    bool
+	verified           bool
+	resumeGuard        string
+	resumeReason       string
+	order              *observedOrderAudit
+	decision           *policyDecisionAudit
+	command            *commandAudit
+	verification       *verificationAudit
+	notification       *notificationAudit
+	notificationFailed bool
+	evidence           map[string]evidenceAudit
+	optionChannels     map[string]string
 }
 
 type observedOrderAudit struct {
@@ -117,7 +118,15 @@ func (tracker *recoveryOutcomeTracker) Record(step orchestration.RoutingStep, re
 	if capability == "" {
 		capability, _ = step.Metadata["capability"].(string)
 	}
+	if result.Skipped {
+		return
+	}
 	if !result.Success {
+		if capability == "send_synthetic_notification" {
+			tracker.mu.Lock()
+			tracker.notificationFailed = true
+			tracker.mu.Unlock()
+		}
 		if capability == "execute_recovery_command" {
 			tracker.recordResumeGuard(result.Error)
 		}
@@ -345,12 +354,30 @@ func (tracker *recoveryOutcomeTracker) ApprovalReference() string {
 	return tracker.command.ApprovalReference
 }
 
+// Called while holding tracker.mu. Delivery is independent of the verified
+// order state and must never be a reason to execute the command again.
+func (tracker *recoveryOutcomeTracker) notificationStatus() string {
+	if !tracker.commandExecuted || !tracker.verified {
+		return "not_applicable"
+	}
+	n, c := tracker.notification, tracker.command
+	if n != nil && c != nil && c.OrderID != "" && n.OrderID == c.OrderID && n.CommandID == c.CommandID && n.Channel != "" {
+		return "confirmed"
+	}
+	if tracker.notificationFailed {
+		return "failed"
+	}
+	return "unconfirmed"
+}
+
 func (tracker *recoveryOutcomeTracker) AuditSummary() map[string]any {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	summary := map[string]any{
-		"command_executed": tracker.commandExecuted,
-		"verified":         tracker.verified,
+		"command_executed":    tracker.commandExecuted,
+		"notification_status": tracker.notificationStatus(),
+		"policy_resolved":     tracker.policyOutcome != "",
+		"verified":            tracker.verified,
 	}
 	if tracker.order != nil {
 		summary["observed_order"] = *tracker.order
@@ -364,7 +391,7 @@ func (tracker *recoveryOutcomeTracker) AuditSummary() map[string]any {
 	if tracker.verification != nil {
 		summary["verification"] = *tracker.verification
 	}
-	if tracker.notification != nil {
+	if tracker.notificationStatus() == "confirmed" {
 		summary["notification"] = *tracker.notification
 	}
 	if tracker.resumeGuard != "" {
@@ -392,6 +419,8 @@ func (tracker *recoveryOutcomeTracker) DeterministicResponse(terminalOutcome, po
 	fmt.Fprintf(&response, "Governed order recovery outcome: %s.", terminalOutcome)
 	if policyOutcome != "" {
 		fmt.Fprintf(&response, " Commerce Core policy outcome: %s.", policyOutcome)
+	} else if terminalOutcome == terminalOutcomeNoMutation {
+		response.WriteString(" Policy evaluation is unresolved.")
 	}
 	if tracker.decision != nil {
 		fmt.Fprintf(&response, " Order %s option %s was evaluated at order version %d against release %s (%s); eligible=%t, approval_required=%t.",
@@ -421,8 +450,10 @@ func (tracker *recoveryOutcomeTracker) DeterministicResponse(terminalOutcome, po
 			tracker.verification.CommandID, tracker.verification.Verified, tracker.verification.FulfillmentStatus,
 			tracker.verification.PaymentStatus, tracker.verification.OrderVersion)
 	}
-	if tracker.notification != nil {
+	if tracker.notificationStatus() == "confirmed" {
 		fmt.Fprintf(&response, " Synthetic notification %s was recorded on channel %s.", tracker.notification.NotificationID, tracker.notification.Channel)
+	} else if terminalOutcome == terminalOutcomeRecovered {
+		response.WriteString(" Synthetic notification delivery was not confirmed.")
 	}
 	if tracker.resumeGuard != "" {
 		fmt.Fprintf(&response, " The approved basis was rejected by the %s guard; resubmit the same event to replan from current state.", tracker.resumeGuard)

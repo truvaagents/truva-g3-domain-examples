@@ -21,13 +21,13 @@ type hitlCommandProjection func(
 // succeeded.
 type hitlCommandProjectingController struct {
 	orchestration.InterruptController
-	checkpointStore orchestration.CheckpointStore
+	checkpointStore orchestration.CheckpointPersistence
 	project         hitlCommandProjection
 }
 
 func newHITLCommandProjectingController(
 	controller orchestration.InterruptController,
-	checkpointStore orchestration.CheckpointStore,
+	checkpointStore orchestration.CheckpointPersistence,
 	project hitlCommandProjection,
 ) orchestration.InterruptController {
 	if controller == nil || checkpointStore == nil || project == nil {
