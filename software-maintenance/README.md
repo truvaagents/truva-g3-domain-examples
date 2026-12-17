@@ -21,10 +21,10 @@ README for the current setup and operational requirements.
 
 ## Setup
 
-> **Framework version:** this example pins the published TruvaG3 **v0.6.2**
-> modules and requires **Go 1.27.3 or newer**. Release builds are the default;
+> **Framework version:** this example pins the published TruvaG3 **v0.7.1**
+> modules and requires **Go 1.27.5 or newer**. Release builds are the default;
 > no local framework replacements are needed. A framework checkout is still
-> required for shared setup helpers and infrastructure; use v0.6.2 or a reviewed
+> required for shared setup helpers and infrastructure; use v0.7.1 or a reviewed
 > compatible newer checkout. Fresh-install live acceptance remains a separate
 > gate; see Public-release readiness below.
 
@@ -52,7 +52,7 @@ alone is not the complete solution.
 
 ### Prerequisites
 
-- Go 1.27.3+, Bash, Git, jq, curl, OpenSSL, shasum, kubectl, Kind, and Docker or Podman.
+- Go 1.27.5+, Bash, Git, jq, curl, OpenSSL, shasum, kubectl, Kind, and Docker or Podman.
 - The domain-examples and framework checkouts as siblings, or an explicit
   `TRUVAG3_ROOT` pointing at the framework checkout. The framework owns shared
   infrastructure; this directory owns only maintenance workloads.
@@ -84,7 +84,7 @@ From your chosen workspace parent directory, clone both repositories as siblings
 (skip the clone command for a checkout you already have; preserve local work):
 
 ```bash
-git clone --branch v0.6.2 https://github.com/truvaagents/truva-g3.git
+git clone --branch v0.7.1 https://github.com/truvaagents/truva-g3.git
 git clone https://github.com/truvaagents/truva-g3-domain-examples.git
 cd truva-g3/examples/travel-chat-agent
 ./setup.sh help
@@ -499,6 +499,25 @@ allowlist.
 | `maintenance-workspace-tool` | Owns workspaces, candidates, Kubernetes Jobs, artifacts and verification receipts | 8401 |
 | `maintenance-publication-tool` | Reads existing PRs and changes; validates receipts and publishes draft-only changes | 8403 |
 | `maintenance-assessment-tool` | Deterministic issue/assessment storage and applicability checks; no LLM | 8404 |
+
+Before accepting a `benign` decision, the [coordinator](agents/maintenance-agent/benign_evidence.go)
+checks the current service profile, every requested observation and any linked
+business outcome. It also requires a successful `read_source_file` result with
+nonempty contract text for the configured repository and a matching pinned
+revision and path. The model assesses whether the returned text covers the
+decision. Missing evidence leaves the decision `inconclusive`.
+
+For example, these fields in a source read request identify the contract
+from the [sample service profile](profiles/retail-order-service.json). Use the
+revision from your own approved profile.
+
+```json
+{
+  "repository_id": "retail-order-service",
+  "revision_sha": "fc24666f9876dcf7e45069c139d7fbacf2724347",
+  "path": "SERVICE_CONTRACT.md"
+}
+```
 
 All eight register with shared discovery. Only agents run the orchestration
 planner. The assessment tool's internal recording endpoint is called by
@@ -1048,7 +1067,7 @@ deployment. Existing `.env` files are not overwritten when the template changes.
 | Area | Value / owner |
 | --- | --- |
 | Planning output | 128,000 tokens per call; includes continuation/regeneration |
-| Synthesis output / synthesis skill input | 30,000 output tokens / 4,096 guidance tokens |
+| Synthesis output / synthesis skill input | 30,000 output tokens / 6,000 guidance tokens by default |
 | Phases | 25 maximum, 19m configured phase timeout |
 | Step timeout setting / base executor HTTP allowance / server write | 14m / 18m / 21m; delegated HTTP calls can get 19m (see below), not a universal 14m call deadline |
 | Coordinator task / collection task | 20m / 2m |
@@ -1092,6 +1111,31 @@ this example does not enable human approval. Ordinary tools remain bounded by
 their parent, client, server and tool-specific deadlines. External repair/review
 ingress reads are 660s (11m), shorter than internal delegation; workspace ingress
 reads are 180s, independent of the multi-call Job lifetime.
+
+### Upgrade an existing installation
+
+Check the root `.env` and each agent's `.env`. Remove an old
+`TRUVAG3_SKILL_SYNTHESIS_TOKEN_BUDGET=4096` override to inherit the v0.7.1
+default. This budget covers response instructions and selected resources
+together. Increasing `TRUVAG3_SYNTHESIS_MAX_TOKENS` only changes the output
+limit. A required resource that exceeds the input budget stops synthesis.
+
+Run the following from `software-maintenance/` with collection disabled.
+Use the release mode explicitly to override any old workspace setting.
+
+```bash
+export MAINTENANCE_FRAMEWORK_SOURCE=release
+GOWORK=off go mod verify
+GOWORK=off go list -m all | grep 'github.com/truvaagents/truva-g3/'
+./setup.sh validate && ./setup.sh deploy-all && ./setup.sh test-all
+```
+
+Expect five v0.7.1 modules without replacements. Check the deployment log
+for release builds of all eight components. The smoke tests check service
+access and configuration. Run a separately authorized investigation to
+verify model decisions.
+
+### Expanded diagnostic profile
 
 The optional [expanded diagnostic profile](profiles/diagnostics/expanded-budget.env)
 retains the 128,000-token planning cap and increases the running-task budget to
@@ -1149,7 +1193,7 @@ template into their own configuration and keep pod grace longer than drains.
 
 | Symptom | First checks |
 | --- | --- |
-| Unknown framework symbols in a build | Check that this example's module pins are v0.6.2, Go is 1.27.3+, and the build uses `GOWORK=off` without local replacements; use `setup.sh` rather than an older copied module file |
+| Unknown framework symbols in a build | Check that this example's module pins are v0.7.1, Go is 1.27.5+, and the build uses `GOWORK=off` without local replacements; use `setup.sh` rather than an older copied module file |
 | Startup rejects credentials | Match identity groups, keep different callers distinct, supply at least 32 characters per service token |
 | Workspace/publication refuses startup | Ready profile requires isolation attestation or explicit development mode; publication-ready profile requires write enablement/credentials |
 | Profile mismatch / stale receipt | Recompute affected pins, rebuild both coordinator and assessment where applicable; drain before policy cutover |
@@ -1169,11 +1213,11 @@ template into their own configuration and keep pod grace longer than drains.
 | Credential ownership | Implemented: component `.env.example` files, explicit backed-up migration, per-component validation and caller/receiver comparisons. |
 | All-components entry point | Implemented: `deploy-all` and `test-all`; checks stop on failure. |
 | Offline setup verification | Passed 64 checks via `node setup.test.mjs` using synthetic credentials and recording helpers. Node.js is required for the development checks. |
-| Workspace image builds | Historical Docker workspace builds passed. Current v0.6.2 verification uses published release builds; current workspace-mode and Podman images were not reverified. |
-| Published release | Passed: v0.6.2 pins with Go 1.27.3, module verification, fresh race tests and vet, all eight release image builds/rollouts and `test-all`. Running binaries link published v0.6.2 modules without replacements. |
+| Workspace image builds | Historical Docker workspace builds passed. Current v0.7.1 verification uses published release builds; current workspace-mode and Podman images were not reverified. |
+| Published release | Verified on the existing Kind cluster on December 14, 2026. All eight running binaries used published v0.7.1 modules and Go 1.27.5 without workspace replacements. The sandbox runner has a separate image pin. |
 | Target-service safety and public release | Pending: maintainers review the service for safe public consumption, then explicitly authorize its public release. Changing repository visibility is not a setup step. |
 | Fork portability | Support for configuring the repository identity is available on the target service's `main` starting with commit `c714bf1`, with build-time resolution from GitHub `origin` and an explicit override. Adoption in the selected fork and deployment, followed by a complete run that reads source and creates a draft PR inside a user-owned fork, remains pending; public visibility alone does not close this gate. |
-| Live acceptance | Passed in existing Kind infrastructure on November 17. Scheduled `SAVE10` traffic exercised repair, verification, independent review and draft publication with the final workspace change. See [November 17 Kind verification](#draft-review-and-publication-verification-2026-11-17). |
+| Live acceptance | Historical run in existing Kind infrastructure on November 17. Scheduled `SAVE10` traffic exercised repair, verification, independent review and draft publication with the final workspace change. See [November 17 Kind verification](#draft-review-and-publication-verification-2026-11-17). |
 
 ### Draft review and publication verification (2026-11-17)
 
@@ -1249,8 +1293,8 @@ Container builds alone do not close the live-acceptance gate above.
 
 ### v0.6.2 release adoption verification (2026-11-06)
 
-All five framework modules used by this example are pinned together to v0.6.2.
-The module minimum and all release/workspace build images use Go 1.27.3. The
+This run pinned the five framework modules to v0.6.2.
+The module minimum and all release/workspace build images used Go 1.27.3. The
 sandbox runner uses the official Go 1.27.3 image index digest, with dependent
 profile fingerprints updated in order; command, permission and resource limits
 remain unchanged.
@@ -1401,7 +1445,7 @@ Current boundaries remain explicit:
 - Automatic admission is currently finite per run; indefinitely unattended
   monitoring needs the explicit continuous-mode extension described under
   [Operational triggers and run controls](#operational-triggers-and-run-controls).
-- Published dependencies are pinned to v0.6.2. Fresh-install live verification
+- Published dependencies are pinned to v0.7.1. Fresh-install live verification
   remains pending; repository paths and component configuration are prepared here.
 - Cancellation protection is a best-effort application guard; crash-safe task
   delivery/recovery is not established here.
@@ -1419,15 +1463,15 @@ Current boundaries remain explicit:
 The relevant framework contracts live in the framework repository, not private
 investigation notes:
 
-- [Agent Development Guide](https://github.com/truvaagents/truva-g3/blob/v0.6.2/docs/building/AGENT_DEVELOPMENT_GUIDE.md)
-  and [Tool Development Guide](https://github.com/truvaagents/truva-g3/blob/v0.6.2/docs/building/TOOL_DEVELOPMENT_GUIDE.md),
-  plus the [Agent Skills Guide](https://github.com/truvaagents/truva-g3/blob/v0.6.2/docs/orchestration/AGENT_SKILLS_GUIDE.md).
-- [Framework Design Principles](https://github.com/truvaagents/truva-g3/blob/v0.6.2/FRAMEWORK_DESIGN_PRINCIPLES.md),
-  [Distributed Tracing Guide](https://github.com/truvaagents/truva-g3/blob/v0.6.2/docs/observability/DISTRIBUTED_TRACING_GUIDE.md)
-  and [Logging Implementation Guide](https://github.com/truvaagents/truva-g3/blob/v0.6.2/docs/observability/LOGGING_IMPLEMENTATION_GUIDE.md).
-- [Core architecture](https://github.com/truvaagents/truva-g3/blob/v0.6.2/core/ARCHITECTURE.md),
-  [orchestration architecture](https://github.com/truvaagents/truva-g3/blob/v0.6.2/orchestration/ARCHITECTURE.md)
-  and [telemetry architecture](https://github.com/truvaagents/truva-g3/blob/v0.6.2/telemetry/ARCHITECTURE.md).
+- [Agent Development Guide](https://github.com/truvaagents/truva-g3/blob/v0.7.1/docs/building/AGENT_DEVELOPMENT_GUIDE.md)
+  and [Tool Development Guide](https://github.com/truvaagents/truva-g3/blob/v0.7.1/docs/building/TOOL_DEVELOPMENT_GUIDE.md),
+  plus the [Agent Skills Guide](https://github.com/truvaagents/truva-g3/blob/v0.7.1/docs/orchestration/AGENT_SKILLS_GUIDE.md).
+- [Framework Design Principles](https://github.com/truvaagents/truva-g3/blob/v0.7.1/FRAMEWORK_DESIGN_PRINCIPLES.md),
+  [Distributed Tracing Guide](https://github.com/truvaagents/truva-g3/blob/v0.7.1/docs/observability/DISTRIBUTED_TRACING_GUIDE.md)
+  and [Logging Implementation Guide](https://github.com/truvaagents/truva-g3/blob/v0.7.1/docs/observability/LOGGING_IMPLEMENTATION_GUIDE.md).
+- [Core architecture](https://github.com/truvaagents/truva-g3/blob/v0.7.1/core/ARCHITECTURE.md),
+  [orchestration architecture](https://github.com/truvaagents/truva-g3/blob/v0.7.1/orchestration/ARCHITECTURE.md)
+  and [telemetry architecture](https://github.com/truvaagents/truva-g3/blob/v0.7.1/telemetry/ARCHITECTURE.md).
 
 These links pin the framework version used by this example. When upgrading,
 review the new release's contracts and the actual implementation together.

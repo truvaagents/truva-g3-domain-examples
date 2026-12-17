@@ -1,6 +1,6 @@
 # Maintenance publication tool — implementation reference
 
-Current published framework dependencies: v0.6.2.
+Current published framework dependencies: v0.7.1.
 
 Includes the concurrent-publication safeguards introduced on 2026-10-16. See the
 [README](../../README.md) and [profile guide](../../PROFILE_SETUP_GUIDE.md)

@@ -12,7 +12,7 @@ target, inspect GitHub source, execute code or call an LLM.
 
 Implementation lives in [internal/serviceevidence](../../internal/serviceevidence);
 [main.go](main.go) owns service bootstrap. The same evidence reader is reused
-by the assessment tool. Framework dependencies are pinned to v0.6.2.
+by the assessment tool. Framework dependencies are pinned to v0.7.1.
 
 ## Capabilities and field relationships
 

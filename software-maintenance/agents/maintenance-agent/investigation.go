@@ -54,6 +54,7 @@ func (agent *maintenanceAgent) handleInvestigationTask(ctx context.Context, task
 	if !execute {
 		if record.Result != nil {
 			task.Result = record.Result
+			reportRecordedCase(reporter)
 		} else {
 			task.Result = admissionResult{CaseID: record.CaseID, TaskID: record.CurrentTaskID, Status: record.Status, Reused: true}
 		}
@@ -142,7 +143,13 @@ func (agent *maintenanceAgent) handleInvestigationTask(ctx context.Context, task
 	}
 	task.Result = result
 	agent.recordCompletedAssessments(ctx, input, result)
+	reportRecordedCase(reporter)
 	return nil
+}
+
+// The case disposition is durable. A progress write must not replay the work.
+func reportRecordedCase(reporter core.ProgressReporter) {
+	_ = reporter.Report(&core.TaskProgress{CurrentStep: 3, TotalSteps: 3, StepName: "case_recorded", Percentage: 100, Message: "Case disposition recorded"})
 }
 
 func (agent *maintenanceAgent) recordExecutionFailure(caseID, taskID, code string) {
@@ -286,6 +293,11 @@ func (agent *maintenanceAgent) buildInvestigationResult(ctx context.Context, inp
 	}
 	if !isLinkedDisposition(decision.Status) && (decision.Assessment != nil || decision.Remediation != nil) {
 		return investigationResult{}, errors.New("assessment/remediation decision references belong to a validated linked disposition")
+	}
+	if result.Status == "benign" && !agent.hasBenignEvidence(input.ObservationRefs, execution.Steps) {
+		result.Status = "inconclusive"
+		result.Summary = "The current contract or attributable outcome evidence is missing."
+		result.Findings = append([]string{result.Summary}, result.Findings...)
 	}
 	if result.Status == "action_proposed" && !reviewSupportsCandidate && (repairErr != nil || repair.CaseID != input.CaseID ||
 		repair.RepairProfileSHA256 != agent.profile.ExpectedRepairProfileSHA256 || repair.ExecutionID == "" ||
