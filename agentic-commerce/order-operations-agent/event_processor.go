@@ -86,16 +86,23 @@ func (a *OrderOperationsAgent) HandleOrderRecovery(ctx context.Context, task *co
 		}
 		return fmt.Errorf("order recovery orchestration: %w", err)
 	}
-	if err := reporter.Report(&core.TaskProgress{CurrentStep: 5, TotalSteps: 5, StepName: "Complete", Percentage: 100, Message: "Recovery workflow completed"}); err != nil {
-		return fmt.Errorf("report completion progress: %w", err)
-	}
 	terminalOutcome, policyOutcome := tracker.Result()
 	if err := incompleteGovernedOutcomeError(terminalOutcome, policyOutcome); err != nil {
 		return err
 	}
+	status, message := "completed", "Recovery workflow completed"
+	audit := tracker.AuditSummary()
+	if policyOutcome == "" {
+		status, message = "incomplete", "Policy evaluation unresolved"
+	} else if terminalOutcome == terminalOutcomeRecovered && audit["notification_status"] != "confirmed" {
+		message = "Recovery verified. Notification unconfirmed."
+	}
+	if err := reporter.Report(&core.TaskProgress{CurrentStep: 5, TotalSteps: 5, StepName: status, Percentage: 100, Message: message}); err != nil {
+		return fmt.Errorf("report completion progress: %w", err)
+	}
 	task.Result = map[string]any{
-		"status": "completed", "terminal_outcome": terminalOutcome, "policy_outcome": policyOutcome, "order_id": orderID,
-		"response": tracker.DeterministicResponse(terminalOutcome, policyOutcome, ""), "audit": tracker.AuditSummary(),
+		"status": status, "terminal_outcome": terminalOutcome, "policy_outcome": policyOutcome, "order_id": orderID,
+		"response": tracker.DeterministicResponse(terminalOutcome, policyOutcome, ""), "audit": audit,
 		"tools_used": response.AgentsInvolved, "request_id": response.RequestID,
 	}
 	outcome = terminalOutcome
@@ -119,157 +126,121 @@ func (a *OrderOperationsAgent) HandleHITLResume(w http.ResponseWriter, r *http.R
 	}
 	checkpointID := strings.TrimPrefix(r.URL.Path, "/hitl/resume/")
 	hitl := a.getHITL()
-	if checkpointID == "" || hitl == nil {
+	if checkpointID == "" || strings.Contains(checkpointID, "/") {
 		http.Error(w, "checkpoint_id is required", http.StatusBadRequest)
 		return
 	}
-	a.Logger.InfoWithContext(r.Context(), "Starting HITL resume", map[string]any{
-		"operation": "hitl_resume", "status": "started", "checkpoint_id": checkpointID,
-	})
-	checkpoint, err := hitl.CheckpointStore.LoadCheckpoint(r.Context(), checkpointID)
-	if err != nil {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+	if hitl == nil || hitl.Resumer == nil || a.getOrchestrator() == nil {
+		http.Error(w, "approval resume is not ready", http.StatusServiceUnavailable)
 		return
 	}
-	if checkpoint.Plan == nil || checkpoint.ResolvedParameters == nil {
-		http.Error(w, "checkpoint is missing its approved plan or parameters", http.StatusConflict)
+	ctx := r.Context()
+	attempt := &recoveryResume{agent: a}
+	execution, err := hitl.Resumer.ResumeWithExecutor(ctx, checkpointID, attempt)
+	// Only persistence may outlive the connection. All tool calls above
+	// remain bound to the caller and the coordinator's claim.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.resumeCleanupTimeout)
+	defer cancel()
+	var rejected *orchestration.ErrCheckpointNotResumable
+	if errors.As(err, &rejected) && rejected.Status == orchestration.CheckpointStatusCompleted {
+		if repairErr := a.reconcileCompleted(ctx, checkpointID); repairErr != nil {
+			telemetry.RecordSpanError(ctx, repairErr)
+			writeRecoveryError(w, repairErr)
+			return
+		}
+		outcome = "already_completed"
+		writeRecoveryError(w, err)
 		return
 	}
-	if checkpoint.CurrentStep == nil {
-		http.Error(w, "checkpoint is missing its interrupted execution step", http.StatusConflict)
+	var lifecycle *orchestration.ErrCheckpointResumeLifecycle
+	lifecycleFailure := errors.As(err, &lifecycle)
+	if lifecycleFailure && lifecycle.Stage != "execute" {
+		// Ownership, successor or persistence is uncertain. Do not overwrite
+		// the task with an unconfirmed outcome from the execution callback.
+		writeRecoveryError(w, err)
 		return
 	}
-	if err := validateRecoveryCompletionPlan(*checkpoint.CurrentStep, checkpoint.Plan); err != nil {
-		checkpoint.Status = orchestration.CheckpointStatusAborted
-		_ = hitl.CheckpointStore.SaveCheckpoint(r.Context(), checkpoint)
-		_ = a.updateTaskFromCheckpoint(r.Context(), checkpoint, map[string]any{"status": "resume_failed", "checkpoint_id": checkpointID, "error": err.Error()})
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
-	ctx, endSpan, err := orchestration.BuildResumeContext(r.Context(), checkpoint)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
-	defer endSpan()
-	tracker := &recoveryOutcomeTracker{}
-	tracker.Restore(checkpoint.StepResults)
-	ctx = orchestration.WithStepCallback(ctx, func(_ int, _ int, step orchestration.RoutingStep, result orchestration.StepResult) {
-		tracker.Record(step, result)
-	})
-	decisionToken, _ := checkpoint.ResolvedParameters["decision_token"].(string)
-	idempotencyKey, _ := checkpoint.ResolvedParameters["idempotency_key"].(string)
-	if decisionToken == "" || idempotencyKey == "" {
-		http.Error(w, "approved checkpoint has no decision_token or idempotency_key", http.StatusConflict)
-		return
-	}
-	checkpoint.ResolvedParameters["approval_reference"] = checkpointID
-	checkpoint.ResolvedParameters["approval_proof"] = approvalProof(a.controlKey, checkpointID, decisionToken, idempotencyKey)
-	orch := a.getOrchestrator()
-	if orch == nil {
-		http.Error(w, "orchestrator is not ready", http.StatusServiceUnavailable)
-		return
-	}
-	response, err := orch.ProcessRequest(ctx, checkpoint.Plan.OriginalRequest, checkpoint.UserContext)
-	if err != nil {
-		if orchestration.IsInterrupted(err) {
-			nested := orchestration.GetCheckpoint(err)
-			if nested == nil {
-				http.Error(w, "resume was interrupted without a checkpoint", http.StatusInternalServerError)
+	if !lifecycleFailure && orchestration.IsInterrupted(err) {
+		child := orchestration.GetCheckpoint(err)
+		// The coordinator can recover a saved successor without executing.
+		parent := attempt.checkpoint
+		if parent == nil {
+			var loadErr error
+			parent, loadErr = hitl.CheckpointStore.LoadCheckpoint(ctx, checkpointID)
+			if loadErr != nil {
+				writeRecoveryError(w, loadErr)
 				return
 			}
-			if updateErr := a.updateTaskFromCheckpoint(r.Context(), checkpoint, map[string]any{"status": "pending_approval", "checkpoint_id": nested.CheckpointID, "resumed_from": checkpointID}); updateErr != nil {
-				http.Error(w, "update resumed task: "+updateErr.Error(), http.StatusInternalServerError)
-				return
-			}
-			delete(checkpoint.ResolvedParameters, "approval_reference")
-			delete(checkpoint.ResolvedParameters, "approval_proof")
-			checkpoint.Status = orchestration.CheckpointStatusCompleted
-			if saveErr := hitl.CheckpointStore.SaveCheckpoint(r.Context(), checkpoint); saveErr != nil {
-				http.Error(w, "complete superseded checkpoint: "+saveErr.Error(), http.StatusInternalServerError)
-				return
-			}
-			outcome = "pending_approval"
-			writeAgentJSON(w, http.StatusAccepted, map[string]any{"status": "pending_approval", "checkpoint_id": nested.CheckpointID, "resumed_from": checkpointID})
+		}
+		result := map[string]any{"status": "pending_approval", "checkpoint_id": child.CheckpointID, "resumed_from": checkpointID}
+		if updateErr := a.persistResumeResult(ctx, parent, result); updateErr != nil {
+			writeRecoveryError(w, updateErr)
 			return
 		}
-		tracker.recordResumeGuard(err.Error())
-		if reconciled, terminal, reconcileErr := a.reconcileStaleBasisResume(r.Context(), hitl, checkpoint, tracker); reconcileErr != nil {
-			http.Error(w, "reconcile stale approval basis: "+reconcileErr.Error(), http.StatusInternalServerError)
-			return
-		} else if reconciled {
-			outcome = terminal
-			writeAgentJSON(w, http.StatusConflict, staleBasisResumeResult(checkpointID, terminal, tracker))
-			return
-		}
-		if updateErr := a.updateTaskFromCheckpoint(r.Context(), checkpoint, map[string]any{"status": "resume_failed", "checkpoint_id": checkpointID, "error": err.Error()}); updateErr != nil {
-			http.Error(w, "resume failed and task reconciliation failed: "+updateErr.Error(), http.StatusInternalServerError)
-			return
-		}
-		statusCode := http.StatusInternalServerError
-		if providerErr, ok := providerClientError(err); ok {
-			statusCode = providerErr.StatusCode()
-			a.Logger.WarnWithContext(ctx, "HITL resume received an AI provider client error", map[string]any{
-				"operation":     "hitl_resume",
-				"status":        "provider_error",
-				"checkpoint_id": checkpointID,
-				"status_code":   statusCode,
-				"provider":      providerErr.Provider(),
-				"model":         providerErr.Model(),
-				"is_transient":  providerErr.IsTransient(),
-				"duration_ms":   time.Since(start).Milliseconds(),
-			})
-		} else {
-			a.Logger.ErrorWithContext(ctx, "HITL resume orchestration failed", map[string]any{
-				"operation":     "hitl_resume",
-				"status":        "failed",
-				"checkpoint_id": checkpointID,
-				"duration_ms":   time.Since(start).Milliseconds(),
-				"error":         err.Error(),
-			})
-		}
-		telemetry.RecordSpanError(ctx, err)
-		http.Error(w, "resume failed: "+err.Error(), statusCode)
+		outcome = "pending_approval"
+		writeAgentJSON(w, http.StatusAccepted, result)
 		return
 	}
-	delete(checkpoint.ResolvedParameters, "approval_reference")
-	delete(checkpoint.ResolvedParameters, "approval_proof")
-	checkpoint.Status = orchestration.CheckpointStatusCompleted
-	terminalOutcome, policyOutcome := tracker.Result()
-	if isSafeStaleBasisOutcome(terminalOutcome) {
-		if reconciled, terminal, reconcileErr := a.reconcileStaleBasisResume(ctx, hitl, checkpoint, tracker); reconcileErr != nil {
-			http.Error(w, "reconcile stale approval basis: "+reconcileErr.Error(), http.StatusInternalServerError)
-			return
-		} else if reconciled {
-			outcome = terminal
-			writeAgentJSON(w, http.StatusConflict, staleBasisResumeResult(checkpointID, terminal, tracker))
-			return
-		}
-	}
-	if err := incompleteApprovedResumeOutcomeError(terminalOutcome, policyOutcome); err != nil {
-		if updateErr := a.updateTaskFromCheckpoint(ctx, checkpoint, map[string]any{"status": "resume_failed", "checkpoint_id": checkpointID, "error": err.Error()}); updateErr != nil {
-			http.Error(w, "resume postcondition failed and task reconciliation failed: "+updateErr.Error(), http.StatusInternalServerError)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if attempt.checkpoint == nil {
+		writeRecoveryError(w, err)
 		return
 	}
-	result := map[string]any{
-		"status": "completed", "terminal_outcome": terminalOutcome, "policy_outcome": policyOutcome,
-		"approved_checkpoint_id": checkpointID, "resumed_from": checkpointID,
-		"response": tracker.DeterministicResponse(terminalOutcome, policyOutcome, checkpointID), "audit": tracker.AuditSummary(),
-		"tools_used": response.AgentsInvolved, "request_id": response.RequestID,
+	terminal, policy := attempt.tracker.Result()
+	var result map[string]any
+	switch {
+	case isSafeStaleBasisOutcome(terminal):
+		result = staleBasisResumeResult(checkpointID, terminal, &attempt.tracker)
+	case terminal == terminalOutcomeRecovered && policy == "approval_required":
+		// A failed notification cannot undo a verified order change. Keep
+		// the real execution outcome separate and do not requeue the order.
+		result = attempt.verifiedResult()
+		result["status"] = "completed"
+		result["execution_success"] = err == nil
+	default:
+		result = map[string]any{"status": "resume_failed", "checkpoint_id": checkpointID, "error": "approved recovery was not verified"}
 	}
-	if err := a.updateTaskFromCheckpoint(ctx, checkpoint, result); err != nil {
-		http.Error(w, "update resumed task: "+err.Error(), http.StatusInternalServerError)
+	if updateErr := a.persistResumeResult(ctx, attempt.checkpoint, result); updateErr != nil {
+		telemetry.RecordSpanError(ctx, updateErr)
+		writeRecoveryError(w, updateErr)
 		return
 	}
-	if err := hitl.CheckpointStore.SaveCheckpoint(ctx, checkpoint); err != nil {
-		http.Error(w, "save completed checkpoint: "+err.Error(), http.StatusInternalServerError)
+	if isSafeStaleBasisOutcome(terminal) {
+		outcome = terminal
+		writeAgentJSON(w, http.StatusConflict, result)
 		return
 	}
-	outcome = terminalOutcome
+	// A historical failure prevents durable checkpoint completion even when
+	// the approved command, verification and notification all succeeded.
+	// Report the persisted business outcome without claiming resume success.
+	if terminal == terminalOutcomeRecovered && policy == "approval_required" &&
+		attempt.onlyHistoricalFailures(execution, lifecycle) {
+		outcome = "recovered_with_prior_failure"
+		writeAgentJSON(w, http.StatusConflict, map[string]any{
+			"status": outcome, "terminal_outcome": terminal, "execution_success": false,
+			"checkpoint_id": checkpointID, "request_id": result["request_id"], "retryable": false,
+			"message": "Recovery verified and notification confirmed. A prior failed step prevented checkpoint completion. Do not repeat the order.",
+		})
+		return
+	}
+	if err != nil {
+		writeRecoveryError(w, err)
+		return
+	}
+	outcome = terminal
 	writeAgentJSON(w, http.StatusOK, result)
+}
+
+func writeRecoveryError(w http.ResponseWriter, err error) {
+	status, _, message := orchestration.HITLErrorResponse(err)
+	var lifecycle *orchestration.ErrCheckpointResumeLifecycle
+	if errors.Is(err, errSupersededApproval) {
+		status, message = http.StatusConflict, errSupersededApproval.Error()
+	} else if errors.As(err, &lifecycle) && lifecycle.Stage == "execute" {
+		if provider, ok := providerClientError(err); ok {
+			status, message = provider.StatusCode(), "AI provider rejected recovery"
+		}
+	}
+	http.Error(w, message, status)
 }
 
 func (a *OrderOperationsAgent) HandleHITLCommandProcessed(ctx context.Context, checkpoint *orchestration.ExecutionCheckpoint, command *orchestration.Command, _ *orchestration.ResumeResult) {
@@ -350,24 +321,6 @@ func staleBasisResumeResult(checkpointID, terminal string, tracker *recoveryOutc
 	}
 }
 
-func (a *OrderOperationsAgent) reconcileStaleBasisResume(ctx context.Context, hitl *HITLInfrastructure, checkpoint *orchestration.ExecutionCheckpoint, tracker *recoveryOutcomeTracker) (bool, string, error) {
-	terminal, _ := tracker.Result()
-	if !isSafeStaleBasisOutcome(terminal) {
-		return false, "", nil
-	}
-	delete(checkpoint.ResolvedParameters, "approval_reference")
-	delete(checkpoint.ResolvedParameters, "approval_proof")
-	checkpoint.Status = orchestration.CheckpointStatusAborted
-	result := staleBasisResumeResult(checkpoint.CheckpointID, terminal, tracker)
-	if err := a.updateTaskFromCheckpoint(ctx, checkpoint, result); err != nil {
-		return false, "", fmt.Errorf("update original task: %w", err)
-	}
-	if err := hitl.CheckpointStore.SaveCheckpoint(ctx, checkpoint); err != nil {
-		return false, "", fmt.Errorf("save aborted checkpoint: %w", err)
-	}
-	return true, terminal, nil
-}
-
 func providerClientError(err error) (core.ProviderError, bool) {
 	var providerErr core.ProviderError
 	if !errors.As(err, &providerErr) || providerErr.StatusCode() < 400 || providerErr.StatusCode() >= 500 {
@@ -388,6 +341,15 @@ func (a *OrderOperationsAgent) updateTaskFromCheckpoint(ctx context.Context, che
 	task, err := store.Get(ctx, taskID)
 	if err != nil {
 		return fmt.Errorf("load task %s: %w", taskID, err)
+	}
+	if result["resumed_from"] != nil {
+		current, _ := task.Result.(map[string]any)
+		if current["status"] == "completed" && current["approved_checkpoint_id"] == checkpoint.CheckpointID {
+			return nil
+		}
+		if current["status"] != "pending_approval" || current["checkpoint_id"] != checkpoint.CheckpointID {
+			return errSupersededApproval
+		}
 	}
 	task.Result = result
 	status, _ := result["status"].(string)

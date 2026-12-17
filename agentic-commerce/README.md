@@ -112,10 +112,18 @@ cp domain-knowledge-gateway/.env.example domain-knowledge-gateway/.env
 ./setup.sh deploy
 ```
 
-The sibling framework checkout must be named `truva-g3`; the component modules
-resolve the local framework source through that stable workspace layout. Use
-`./setup.sh help` for the authoritative verb list; do not build or apply the
-child components manually.
+The setup script uses the sibling `truva-g3` checkout for shared infrastructure
+and deployment helpers. All three components build with Go 1.27.5 and published
+TruvaG3 v0.7.1 modules so they share the same Redis discovery format.
+When upgrading, remove `TRUVAG3_SKILLS_REDIS_DB` and `TRUVAG3_HITL_REDIS_DB`
+from `order-operations-agent/.env`. Use Redis DB 0. Finish outstanding approvals
+before upgrading because the old numbered databases are separate.
+
+```bash
+./setup.sh test-local
+./setup.sh rebuild
+./setup.sh smoke
+```
 
 The lifecycle follows the same interface as the repository's agent and tool
 examples:
@@ -167,6 +175,10 @@ curl -s -X POST http://agentic-commerce.localhost/hitl/command \
   -d '{"checkpoint_id":"<checkpoint-id>","type":"approve"}'
 curl -s -X POST http://agentic-commerce.localhost/hitl/resume/<checkpoint-id>
 ```
+
+Check the [order agent’s resume outcomes](order-operations-agent/README.md#resume-outcomes)
+before retrying. An earlier failed step can prevent checkpoint completion
+even after the order has been recovered and the notification confirmed.
 
 Event IDs are deduplicated for 24 hours. A duplicate active or completed event
 is rejected; a duplicate whose task failed is safely reset and requeued without

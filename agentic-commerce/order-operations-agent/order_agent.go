@@ -14,12 +14,14 @@ import (
 
 type OrderOperationsAgent struct {
 	*core.BaseAgent
-	orchestrator *orchestration.AIOrchestrator
-	hitl         *HITLInfrastructure
-	taskStore    core.TaskStore
-	controlKey   []byte
-	planStates   *governedPlanStateStore
-	mu           sync.RWMutex
+	orchestrator         *orchestration.AIOrchestrator
+	hitl                 *HITLInfrastructure
+	taskStore            core.TaskStore
+	receipts             recoveryReceipts
+	resumeCleanupTimeout time.Duration
+	controlKey           []byte
+	planStates           *governedPlanStateStore
+	mu                   sync.RWMutex
 }
 
 func NewOrderOperationsAgent(controlKey string) (*OrderOperationsAgent, error) {

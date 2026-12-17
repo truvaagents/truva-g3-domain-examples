@@ -140,14 +140,8 @@ docker_build_all() {
 
 prepare_docker_context() {
     BUILD_CONTEXT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/truvag3-domain-build.XXXXXX")"
-    mkdir -p \
-        "$BUILD_CONTEXT_DIR/truva-g3" \
-        "$BUILD_CONTEXT_DIR/truva-g3-domain-examples"
+    mkdir -p "$BUILD_CONTEXT_DIR/truva-g3-domain-examples"
 
-    tar -C "$TRUVAG3_ROOT" \
-        --exclude='.git' --exclude='coverage.out' --exclude='notes' \
-        -cf - ai core orchestration resilience telemetry | \
-        tar -C "$BUILD_CONTEXT_DIR/truva-g3" -xf -
     tar -C "$DOMAIN_REPO_ROOT" \
         --exclude='agentic-commerce/.env' \
         --exclude='agentic-commerce/*/.env' \

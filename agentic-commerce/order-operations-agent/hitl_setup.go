@@ -11,6 +11,7 @@ import (
 )
 
 type HITLInfrastructure struct {
+	Resumer         *orchestration.ResumeCoordinator
 	CheckpointStore *orchestration.RedisCheckpointStore
 	CommandStore    *orchestration.RedisCommandStore
 	Controller      *orchestration.DefaultInterruptController
